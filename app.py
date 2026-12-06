@@ -211,6 +211,9 @@ QUESTION_TEXTS = {
 QUESTION_ORDER = ["time_available", "watching_with", "mood", "review_importance", "discovery"]
 REVIEWS_STRICT = "חשובות מאוד!"
 SURPRISE = "תפתיעו אותי"
+HIT = "להיט שכולם מדברים עליו"
+GEM = "פנינה נסתרת שלא הרבה מכירים"
+DISCOVERY_WEIGHT = 0.15   # כמה השאלה החמישית מזיזה את הציון לכיוון כותרים מוכרים / פחות מוכרים
 MIN_RATING_STRICT, MIN_VOTES_STRICT = 7.0, 50
 
 AGE_FAMILY, AGE_TEEN, AGE_ADULT, AGE_NR = "לכל המשפחה", "נוער 13+", "מבוגרים 16+", "לא מדורג"
@@ -545,18 +548,21 @@ def save_feedback(answers, cid, title, label):
 # ------------------------------------------------------------
 def pick_diverse_batch(candidates, cat, answers, size=4):
     """בוחר 4 כותרים לפי סדר הציון, אבל בלי שהסבב יהיה כולו מאותו סוג:
-    לכל היותר כותר מונפש אחד (חוץ מצפייה עם ילדים או משפחה) ולכל היותר 2 מאותו ז'אנר ראשי.
+    לכל היותר כותר מונפש אחד (חוץ מצפייה עם ילדים או משפחה), לכל היותר אנימה יפנית אחת (לכל הקהלים)
+    ולכל היותר 2 מאותו ז'אנר ראשי.
     אם אין מספיק כותרים שעומדים בזה, משלימים מהרשימה הרגילה."""
     max_anim = size if answers.get("watching_with") in ("ילדים", "משפחה") else 1
-    batch, n_anim, per_genre = [], 0, {}
+    batch, n_anim, n_anime, per_genre = [], 0, 0, {}
     for r in candidates:
         c = cat.iloc[r["idx"]]
         is_anim = "אנימציה" in (c.get("genre_list") or [])
+        is_anime = is_anim and c.get("original_language") == "ja"     # אנימה יפנית: לכל היותר אחת בסבב, לכל הקהלים
         g = c.get("genre", "")
-        if (is_anim and n_anim >= max_anim) or per_genre.get(g, 0) >= 2:
+        if (is_anim and n_anim >= max_anim) or (is_anime and n_anime >= 1) or per_genre.get(g, 0) >= 2:
             continue
         batch.append(r)
         n_anim += is_anim
+        n_anime += is_anime
         per_genre[g] = per_genre.get(g, 0) + 1
         if len(batch) == size:
             return batch
@@ -580,6 +586,14 @@ def get_recommendations(answers, bundle, model_data):
     rating_norm = np.clip((cat["rating_filled"].values - 5) / 4, 0, 1)
     strict = answers.get("review_importance") == REVIEWS_STRICT
     score = 0.60 * proba + 0.40 * rating_norm if strict else 0.90 * proba + 0.10 * rating_norm
+    # השאלה החמישית: "להיט" מקדם כותרים מוכרים, "פנינה נסתרת" מקדמת כותרים פחות מוכרים.
+    # "מוכר" נמדד לפי מספר המדרגים (בסולם לוגריתמי, 0 עד 1). אין קידום כללי לכותרים מוכרים.
+    votes_log = np.log1p(cat["vote_count"].values.astype(float))
+    known = (votes_log - votes_log.min()) / max(votes_log.max() - votes_log.min(), 1e-9)
+    if answers.get("discovery") == HIT:
+        score = score + DISCOVERY_WEIGHT * known
+    elif answers.get("discovery") == GEM:
+        score = score + DISCOVERY_WEIGHT * (1 - known)
     if answers.get("discovery") == SURPRISE:
         score = score + np.random.default_rng(int(time.time())).normal(0, 0.06, n)
 
