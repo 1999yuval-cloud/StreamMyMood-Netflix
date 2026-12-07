@@ -12,6 +12,8 @@ import json
 import time
 import uuid
 import base64
+import gc
+import ctypes
 import threading
 from datetime import datetime
 
@@ -461,6 +463,18 @@ def _model_store():
     return {"models": {}, "latest": None, "training": set(), "lock": threading.Lock()}
 
 
+def _keep_only(store, data):
+    """שומרים בזיכרון רק את המודל האחרון. כל מודל תופס כ-70MB, ולכן מודלים ישנים נמחקים מיד,
+    אחרת הזיכרון של השרת מתמלא אחרי כמה משובים והאפליקציה קורסת."""
+    store["models"] = {data["sig"]: data}
+    store["latest"] = data
+    gc.collect()
+    try:                                   # בלינוקס: מחזירים למערכת זיכרון ששוחרר (אחרת הוא נשאר תפוס)
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def get_model(bundle_created, fb_sig, bundle):
     """מחזיר מודל מיד. אם נוסף פידבק חדש, המודל המעודכן מתאמן ברקע, ובינתיים משתמשים במודל האחרון.
     כך "התחל מחדש" לא מחכה לאימון. רק בהפעלה הראשונה של השרת (כשאין שום מודל) מחכים לאימון."""
@@ -478,8 +492,8 @@ def get_model(bundle_created, fb_sig, bundle):
             saved = joblib.load(MODEL_FILE)
             if str(saved.get("sig", "")).startswith(f"{bundle_created}|"):
                 with store["lock"]:
-                    store["models"][saved["sig"]] = saved
-                    store["latest"] = latest = saved
+                    _keep_only(store, saved)
+                    latest = saved
                 if saved["sig"] == sig:
                     return saved
         except Exception:
@@ -488,12 +502,11 @@ def get_model(bundle_created, fb_sig, bundle):
     if latest is None:                                        # אין שום מודל: מאמנים עכשיו (פעם אחת)
         data = _train_model(bundle, sig)
         with store["lock"]:
-            store["models"][sig] = data
-            store["latest"] = data
+            _keep_only(store, data)
         return data
 
     with store["lock"]:
-        start = sig not in store["training"]
+        start = not store["training"]          # אימון אחד בכל פעם. משוב שמגיע בזמן אימון ייכלל באימון הבא
         if start:
             store["training"].add(sig)
     if start:
@@ -501,8 +514,7 @@ def get_model(bundle_created, fb_sig, bundle):
             try:
                 data = _train_model(bundle, sig)
                 with store["lock"]:
-                    store["models"][sig] = data
-                    store["latest"] = data
+                    _keep_only(store, data)
             except Exception as e:
                 print(f"[model] background training failed: {e}")
             finally:
