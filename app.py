@@ -215,7 +215,10 @@ REVIEWS_STRICT = "חשובות מאוד!"
 SURPRISE = "תפתיעו אותי"
 HIT = "להיט שכולם מדברים עליו"
 GEM = "פנינה נסתרת שלא הרבה מכירים"
-DISCOVERY_WEIGHT = 0.15   # כמה השאלה החמישית מזיזה את הציון לכיוון כותרים מוכרים / פחות מוכרים
+DISCOVERY_WEIGHT = 0.15
+EXPLOIT_POOL = 30     # 3 כרטיסים מוגרלים מתוך 30 המתאימים ביותר
+EXPLORE_POOL = 150
+KNOWN_VOTES = 1000    # "כותר מוכר" = לפחות 1,000 מדרגים    # כרטיס רביעי מוגרל מתוך המקומות 31-150 (חקירה)   # כמה השאלה החמישית מזיזה את הציון לכיוון כותרים מוכרים / פחות מוכרים
 MIN_RATING_STRICT, MIN_VOTES_STRICT = 7.0, 50
 
 AGE_FAMILY, AGE_TEEN, AGE_ADULT, AGE_NR = "לכל המשפחה", "נוער 13+", "מבוגרים 16+", "לא מדורג"
@@ -558,32 +561,67 @@ def save_feedback(answers, cid, title, label):
 # ------------------------------------------------------------
 # המלצות
 # ------------------------------------------------------------
-def pick_diverse_batch(candidates, cat, answers, size=4):
-    """בוחר 4 כותרים לפי סדר הציון, אבל בלי שהסבב יהיה כולו מאותו סוג:
-    לכל היותר כותר מונפש אחד (חוץ מצפייה עם ילדים או משפחה), לכל היותר אנימה יפנית אחת (לכל הקהלים)
-    ולכל היותר 2 מאותו ז'אנר ראשי.
+def _weighted_order(items, rng):
+    """מסדר את הרשימה באקראי, כשלכותר גבוה יותר בדירוג יש סיכוי גבוה יותר להיות מוקדם.
+    משקל לפי מיקום: הראשון 1, העשירי כחצי, השלושים כרבע."""
+    if not items:
+        return []
+    w = 1.0 / (1.0 + np.arange(len(items)) / 10.0)
+    keys = rng.random(len(items)) ** (1.0 / w)
+    return [items[k] for k in np.argsort(-keys)]
+
+
+def pick_diverse_batch(candidates, cat, answers, size=4, rng=None):
+    """בוחר 4 כותרים מתוך הרשימה המדורגת (שכבר עברה את סינון הגיל, הזמן והביקורות):
+    - 3 כרטיסים מוגרלים מתוך 30 המתאימים ביותר (ניצול: המלצות שהמודל בטוח בהן).
+    - כרטיס אחד מוגרל מתוך המקומות 31 עד 150 (חקירה: הזדמנות לכותרים שעוד לא הוצגו ולא קיבלו משוב).
+      למי שבחר "להיט", כרטיס החקירה נבחר רק מכותרים מוכרים (לפחות 1,000 מדרגים).
+    כך משתמשים עם אותן תשובות לא מקבלים תמיד את אותם 4 כותרים, ויותר כותרים מקבלים משוב.
+    כללי הגיוון נשמרים: לכל היותר כותר מונפש אחד (חוץ מצפייה עם ילדים או משפחה),
+    לכל היותר אנימה יפנית אחת, ולכל היותר 2 מאותו ז'אנר ראשי.
     אם אין מספיק כותרים שעומדים בזה, משלימים מהרשימה הרגילה."""
+    rng = rng if rng is not None else np.random.default_rng()
     max_anim = size if answers.get("watching_with") in ("ילדים", "משפחה") else 1
-    batch, n_anim, n_anime, per_genre = [], 0, 0, {}
-    for r in candidates:
+    batch, state = [], {"anim": 0, "anime": 0, "genre": {}}
+
+    def try_add(r):
         c = cat.iloc[r["idx"]]
         is_anim = "אנימציה" in (c.get("genre_list") or [])
         is_anime = is_anim and c.get("original_language") == "ja"     # אנימה יפנית: לכל היותר אחת בסבב, לכל הקהלים
         g = c.get("genre", "")
-        if (is_anim and n_anim >= max_anim) or (is_anime and n_anime >= 1) or per_genre.get(g, 0) >= 2:
-            continue
+        if r in batch or (is_anim and state["anim"] >= max_anim) or (is_anime and state["anime"] >= 1) \
+                or state["genre"].get(g, 0) >= 2:
+            return False
         batch.append(r)
-        n_anim += is_anim
-        n_anime += is_anime
-        per_genre[g] = per_genre.get(g, 0) + 1
-        if len(batch) == size:
-            return batch
-    for r in candidates:                       # השלמה, אם הגיוון השאיר פחות מ-4
-        if len(batch) == size:
+        state["anim"] += is_anim
+        state["anime"] += is_anime
+        state["genre"][g] = state["genre"].get(g, 0) + 1
+        return True
+
+    exploit = _weighted_order(candidates[:EXPLOIT_POOL], rng)
+    explore = list(candidates[EXPLOIT_POOL:EXPLORE_POOL])
+    if answers.get("discovery") == HIT:        # מי שביקש להיט: גם כרטיס החקירה הוא כותר מוכר
+        explore = [r for r in explore if cat.iloc[r["idx"]].get("vote_count", 0) >= KNOWN_VOTES]
+    rng.shuffle(explore)
+    n_exploit = size - 1 if explore else size
+    for r in exploit:                          # 3 כרטיסי ניצול
+        if len(batch) >= n_exploit:
+            break
+        try_add(r)
+    for r in explore:                          # כרטיס חקירה אחד
+        if len(batch) >= size:
+            break
+        try_add(r)
+    for r in exploit + explore + list(candidates[EXPLORE_POOL:]):   # השלמה לפי כללי הגיוון
+        if len(batch) >= size:
+            break
+        try_add(r)
+    for r in candidates:                       # השלמה אחרונה, אם הגיוון השאיר פחות מ-4
+        if len(batch) >= size:
             break
         if r not in batch:
             batch.append(r)
-    return batch
+    return sorted(batch, key=lambda r: -r["score"])
 
 
 def get_recommendations(answers, bundle, model_data):
