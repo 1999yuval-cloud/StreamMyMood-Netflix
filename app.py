@@ -218,7 +218,8 @@ GEM = "פנינה נסתרת שלא הרבה מכירים"
 DISCOVERY_WEIGHT = 0.15
 EXPLOIT_POOL = 30     # 3 כרטיסים מוגרלים מתוך 30 המתאימים ביותר
 EXPLORE_POOL = 150
-KNOWN_VOTES = 1000    # "כותר מוכר" = לפחות 1,000 מדרגים    # כרטיס רביעי מוגרל מתוך המקומות 31-150 (חקירה)   # כמה השאלה החמישית מזיזה את הציון לכיוון כותרים מוכרים / פחות מוכרים
+KNOWN_VOTES = 1000
+LANG_BONUS = 0.05     # עדיפות קלה לתוכן באנגלית או בעברית
 MIN_RATING_STRICT, MIN_VOTES_STRICT = 7.0, 50
 
 AGE_FAMILY, AGE_TEEN, AGE_ADULT, AGE_NR = "לכל המשפחה", "נוער 13+", "מבוגרים 16+", "לא מדורג"
@@ -644,6 +645,10 @@ def get_recommendations(answers, bundle, model_data):
         score = score + DISCOVERY_WEIGHT * known
     elif answers.get("discovery") == GEM:
         score = score + DISCOVERY_WEIGHT * (1 - known)
+    # עדיפות קלה לתוכן באנגלית או בעברית, השפות שרוב הצופים בישראל רגילים אליהן.
+    # זו תוספת קטנה לציון ולא סינון: תוכן בשפות אחרות עדיין מופיע כשהוא מתאים מאוד.
+    lang = cat["original_language"].values
+    score = score + LANG_BONUS * np.isin(lang, ["en", "he"])
     if answers.get("discovery") == SURPRISE:
         score = score + np.random.default_rng(int(time.time())).normal(0, 0.06, n)
 
